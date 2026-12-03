@@ -244,6 +244,12 @@ pub const InitOptions = struct {
     open_flag: ?*bool = null,
 
     button_order: ?dvui.enums.DialogButtonOrder = null,
+
+    /// Frames an image texture nobody drew is kept before it is freed (`Texture.Cache.grace_frames`),
+    /// and the most its idle textures may hold together (`Texture.Cache.idle_bytes_cap`): a region
+    /// skipped or covered for a few frames keeps its decoded images instead of decoding them again.
+    texture_cache_grace_frames: u16 = dvui.Texture.Cache.default_grace_frames,
+    texture_cache_idle_bytes_cap: usize = dvui.Texture.Cache.default_idle_bytes_cap,
 };
 
 pub fn init(
@@ -278,6 +284,7 @@ pub fn init(
         .current_parent = undefined,
         .theme = undefined, // set below
         .open_flag = init_opts.open_flag,
+        .texture_cache = .{ .grace_frames = init_opts.texture_cache_grace_frames, .idle_bytes_cap = init_opts.texture_cache_idle_bytes_cap },
         .backend = backend_ctx,
         .accesskit = .{},
     };

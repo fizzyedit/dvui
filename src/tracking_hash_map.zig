@@ -2,6 +2,8 @@ pub fn Tracked(comptime V: type) type {
     return struct {
         inner: V,
         used: bool = true,
+        /// Resets in a row it has gone unused (`Iterator.next_idle`).
+        idle: u16 = 0,
     };
 }
 
@@ -94,6 +96,29 @@ pub fn TrackingAutoHashMap(
                 }
                 defer it.map.removeByPtr(entry.key_ptr);
                 return .{ .key = entry.key_ptr.*, .value = entry.value_ptr.inner, .used = entry.value_ptr.used };
+            }
+
+            /// `next_resetting` with a grace period: an item unused since the last reset is kept
+            /// while it has gone unused for no more than `grace` resets in a row, and while `keep`
+            /// says so (a cap on what idle items may hold), and returned (removed) after. A used
+            /// item's count starts again.
+            pub fn next_idle(it: *Iterator, grace: u16, ctx: anytype, comptime keep: fn (@TypeOf(ctx), V) bool) ?KV {
+                it.map.lockPointers();
+                defer it.map.unlockPointers();
+                while (it.map_it.next()) |entry| {
+                    if (entry.value_ptr.used or it.retain_map.contains(entry.key_ptr.*)) {
+                        entry.value_ptr.used = false;
+                        entry.value_ptr.idle = 0;
+                        continue;
+                    }
+                    if (entry.value_ptr.idle < grace and keep(ctx, entry.value_ptr.inner)) {
+                        entry.value_ptr.idle += 1;
+                        continue;
+                    }
+                    defer it.map.removeByPtr(entry.key_ptr);
+                    return .{ .key = entry.key_ptr.*, .value = entry.value_ptr.inner, .used = false };
+                }
+                return null;
             }
 
             /// Returns all items of the Map without changing the "used state"
