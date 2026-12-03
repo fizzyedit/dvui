@@ -76,17 +76,6 @@ pub const Target = struct {
 
 pub const Cache = struct {
     cache: Storage = .empty,
-    /// Frames a texture nobody drew is kept before `reset` frees it (`Window.InitOptions`): a
-    /// region skipped or covered for a frame or two (a drawer's page under its glass, a picture
-    /// outside the clip) would otherwise make its image again, decoding it, on the frame it shows.
-    /// 0 frees it after one undrawn frame, as before.
-    grace_frames: u16 = default_grace_frames,
-    /// The most bytes (width × height × 4) the textures kept in their grace may hold together;
-    /// past it they are freed at once.
-    idle_bytes_cap: usize = default_idle_bytes_cap,
-    /// What the kept idle textures hold, worked out at each `reset`.
-    idle_bytes: usize = 0,
-
     /// Used to defer destroying textures until the next call to `reset` or `deinit`
     trash: Trash = .empty,
     trash_target: std.ArrayList(dvui.Texture.Target) = .empty,
@@ -95,9 +84,6 @@ pub const Cache = struct {
     pub const Trash = std.ArrayList(dvui.Texture);
 
     pub const Key = u64;
-
-    pub const default_grace_frames: u16 = 8;
-    pub const default_idle_bytes_cap: usize = 64 * 1024 * 1024;
 
     pub fn get(self: *Cache, key: Key) ?Texture {
         return self.cache.get(key);
@@ -145,11 +131,7 @@ pub const Cache = struct {
     /// `allocator` is only used for the returned slice and can be
     /// different from the one used for calls to `add`
     pub fn reset(self: *Cache, backend: dvui.Backend) void {
-        var it = self.cache.iterator();
-        self.idle_bytes = 0;
-        while (it.next_idle(self.grace_frames, self, keepIdle)) |kv| {
-            backend.textureDestroy(kv.value);
-        }
+        self.resetIdle(backend);
         for (self.trash.items) |tex| {
             backend.textureDestroy(tex);
         }
@@ -161,11 +143,57 @@ pub const Cache = struct {
         self.trash_target.clearRetainingCapacity();
     }
 
-    fn keepIdle(self: *Cache, tex: Texture) bool {
-        const bytes = @as(usize, tex.width) * tex.height * 4;
-        if (self.idle_bytes + bytes > self.idle_bytes_cap) return false;
-        self.idle_bytes += bytes;
-        return true;
+    /// Frames a texture nobody drew is kept before `reset` frees it: a region skipped or covered for
+    /// a frame or two (a drawer's page under its glass, a picture outside the clip) would otherwise
+    /// make its image again, decoding it, on the frame it shows. 0 frees it after one undrawn
+    /// frame, as before. A process-wide setting, not a field, so the plugin boundary's shape (the
+    /// `Window` and `Cache` layouts plugins share) is unchanged.
+    pub var grace_frames: u16 = 8;
+    /// The most bytes (width × height × 4) textures kept in their grace may hold together; past it
+    /// they are freed at once.
+    pub var idle_bytes_cap: usize = 64 * 1024 * 1024;
+
+    /// How many resets in a row each idle entry has gone unused (`grace_frames`), by key: kept
+    /// beside the cache so its entries keep their layout. Idle entries only, so it stays small.
+    var idle: std.AutoHashMapUnmanaged(Key, u16) = .empty;
+    const idle_gpa = std.heap.page_allocator;
+
+    /// `reset`'s part for the stored textures: a used one is marked unused and its idle count
+    /// dropped; an unused one is kept while it has gone unused for no more than `grace_frames`
+    /// resets and the kept ones fit in `idle_bytes_cap`, and destroyed after.
+    fn resetIdle(self: *Cache, backend: dvui.Backend) void {
+        const map = &self.cache.map;
+        map.lockPointers();
+        var idle_bytes: usize = 0;
+        var doomed: [64]Key = undefined;
+        var n_doomed: usize = 0;
+        var it = map.iterator();
+        while (it.next()) |e| {
+            const key = e.key_ptr.*;
+            if (e.value_ptr.used or self.cache.retain_map.contains(key)) {
+                e.value_ptr.used = false;
+                _ = idle.remove(key);
+                continue;
+            }
+            const n = idle.get(key) orelse 0;
+            const tex = e.value_ptr.inner;
+            const bytes = @as(usize, tex.width) * tex.height * 4;
+            if (n < grace_frames and idle_bytes + bytes <= idle_bytes_cap) {
+                if (idle.put(idle_gpa, key, n + 1)) {
+                    idle_bytes += bytes;
+                    continue;
+                } else |_| {}
+            }
+            if (n_doomed == doomed.len) continue; // the rest go next reset
+            doomed[n_doomed] = key;
+            n_doomed += 1;
+        }
+        map.unlockPointers();
+        for (doomed[0..n_doomed]) |key| {
+            _ = idle.remove(key);
+            const kv = map.fetchRemove(key) orelse continue;
+            backend.textureDestroy(kv.value.inner);
+        }
     }
 
     /// Deallocates and destroys all stored textures
@@ -525,54 +553,42 @@ test {
 }
 
 test "a cached texture undrawn for fewer frames than the grace is kept, and freed after it" {
-    const gpa = std.testing.allocator;
-    var cache: Cache = .{ .grace_frames = 3 };
-    var cell: u8 = 0;
-    const tex: Texture = .{ .ptr = &cell, .width = 16, .height = 16, .format = .rgba_32, .interpolation = .linear, .wrap_u = .clamp, .wrap_v = .clamp };
-    try cache.add(gpa, 1, tex);
-    defer cache.cache.deinit(gpa);
-    defer cache.trash.deinit(gpa);
-    // Each reset without a get is a frame it was not drawn.
-    var it = cache.cache.iterator();
-    try std.testing.expect(it.next_idle(cache.grace_frames, &cache, Cache.keepIdle) == null); // drawn this frame (added)
-    for (0..3) |_| {
-        cache.idle_bytes = 0;
-        var iter_b = cache.cache.iterator();
-        try std.testing.expect(iter_b.next_idle(cache.grace_frames, &cache, Cache.keepIdle) == null);
-        try std.testing.expect(cache.cache.count() == 1);
-    }
-    // Drawn again in its grace: kept, its count starts again (the reset after the frame it was
-    // drawn in), then three more undrawn frames kept, and the fourth frees it.
-    try std.testing.expect(cache.get(1) != null);
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const prev = Cache.grace_frames;
+    defer Cache.grace_frames = prev;
+    Cache.grace_frames = 3;
+    const cw = dvui.currentWindow();
+    var px: [16 * 16 * 4]u8 = @splat(255);
+    const tex = try cw.backend.textureCreate(&px, .{ .width = 16, .height = 16 });
+    try cw.texture_cache.add(cw.gpa, 77, tex);
+    const backend = cw.backend;
+    // The reset after the frame it was added in, then undrawn resets: kept for three.
     for (0..4) |_| {
-        cache.idle_bytes = 0;
-        var iter_d = cache.cache.iterator();
-        try std.testing.expect(iter_d.next_idle(cache.grace_frames, &cache, Cache.keepIdle) == null);
+        cw.texture_cache.reset(backend);
+        try std.testing.expectEqual(@as(usize, 1), cw.texture_cache.cache.count());
     }
-    try std.testing.expectEqual(@as(u32, 1), cache.cache.count());
-    for (0..1) |_| {
-        cache.idle_bytes = 0;
-        var iter_c = cache.cache.iterator();
-        _ = iter_c.next_idle(cache.grace_frames, &cache, Cache.keepIdle);
+    // Drawn again within its grace: its count starts again.
+    try std.testing.expect(cw.texture_cache.get(77) != null);
+    for (0..4) |_| {
+        cw.texture_cache.reset(backend);
+        try std.testing.expectEqual(@as(usize, 1), cw.texture_cache.cache.count());
     }
-    // A fourth undrawn frame past the grace: freed.
-    try std.testing.expectEqual(@as(u32, 0), cache.cache.count());
+    // A fourth undrawn reset past the grace: freed.
+    cw.texture_cache.reset(backend);
+    try std.testing.expectEqual(@as(usize, 0), cw.texture_cache.cache.count());
 }
 
 test "kept idle textures are capped by the bytes they hold" {
-    const gpa = std.testing.allocator;
-    var cache: Cache = .{ .grace_frames = 8, .idle_bytes_cap = 16 * 16 * 4 };
-    defer cache.cache.deinit(gpa);
-    defer cache.trash.deinit(gpa);
-    var cells: [2]u8 = .{ 0, 0 };
-    for (0..2) |i| try cache.add(gpa, i, .{ .ptr = &cells[i], .width = 16, .height = 16, .format = .rgba_32, .interpolation = .linear, .wrap_u = .clamp, .wrap_v = .clamp });
-    var it = cache.cache.iterator();
-    _ = it.next_idle(cache.grace_frames, &cache, Cache.keepIdle); // used this frame
-    cache.idle_bytes = 0;
-    var it2 = cache.cache.iterator();
-    var freed: u32 = 0;
-    while (it2.next_idle(cache.grace_frames, &cache, Cache.keepIdle)) |_| freed += 1;
-    // Room for one of the two in the cap: the other is freed at once.
-    try std.testing.expectEqual(@as(u32, 1), freed);
-    try std.testing.expectEqual(@as(u32, 1), cache.cache.count());
+    var t = try dvui.testing.init(.{});
+    defer t.deinit();
+    const prev = Cache.idle_bytes_cap;
+    defer Cache.idle_bytes_cap = prev;
+    Cache.idle_bytes_cap = 16 * 16 * 4;
+    const cw = dvui.currentWindow();
+    var px: [16 * 16 * 4]u8 = @splat(255);
+    for (0..2) |i| try cw.texture_cache.add(cw.gpa, 90 + i, try cw.backend.textureCreate(&px, .{ .width = 16, .height = 16 }));
+    cw.texture_cache.reset(cw.backend); // the frame they were added in
+    cw.texture_cache.reset(cw.backend); // undrawn: room for one of the two
+    try std.testing.expectEqual(@as(usize, 1), cw.texture_cache.cache.count());
 }
